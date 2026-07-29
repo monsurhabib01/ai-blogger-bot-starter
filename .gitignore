@@ -1,0 +1,11 @@
+config.py
+topics_config.json
+client_secret.json
+token.pickle
+*.log
+used_topics.txt
+generated_titles.txt
+last_post_date.txt
+debug_groq.txt
+__pycache__/
+*.pyc

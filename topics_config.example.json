@@ -1,0 +1,9 @@
+{
+  "niche_persona": "a senior practitioner with 8 years of hands-on experience in [YOUR NICHE]",
+  "target_readers": "describe who reads your blog, e.g. developers, marketers, small business owners in [YOUR REGION]",
+  "topics": [
+    ["Your First Blog Post Topic Title", "image-keyword", "Label1,Label2,Label3"],
+    ["Your Second Blog Post Topic Title", "image-keyword", "Label1,Label2,Label3"],
+    ["Add as many topics as you want — the bot rotates through them and resets once all are used", "image-keyword", "Label1,Label2,Label3"]
+  ]
+}

@@ -1,0 +1,6 @@
+# Rename this file to config.py and fill in your own values.
+# Never commit config.py with real keys to a public repo.
+
+GROQ_API_KEY = "your-groq-api-key-here"       # Free tier: https://console.groq.com
+BLOG_ID = "your-blogger-blog-id-here"          # Found in Blogger dashboard URL
+UNSPLASH_ACCESS_KEY = "your-unsplash-key-here" # Free tier: https://unsplash.com/developers
