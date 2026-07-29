@@ -1,6 +1,7 @@
 {
   "niche_persona": "a senior practitioner with 8 years of hands-on experience in [YOUR NICHE]",
   "target_readers": "describe who reads your blog, e.g. developers, marketers, small business owners in [YOUR REGION]",
+  "generate_social_drafts": true,
   "topics": [
     ["Your First Blog Post Topic Title", "image-keyword", "Label1,Label2,Label3"],
     ["Your Second Blog Post Topic Title", "image-keyword", "Label1,Label2,Label3"],

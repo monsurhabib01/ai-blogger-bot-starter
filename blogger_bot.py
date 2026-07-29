@@ -62,10 +62,14 @@ NICHE_PERSONA = _cfg["niche_persona"]
 TARGET_READERS = _cfg["target_readers"]
 TOPICS = [tuple(t) for t in _cfg["topics"]]
 
+# Social repurposing toggle — set to False in topics_config.json if you only want blog posts
+GENERATE_SOCIAL_DRAFTS = _cfg.get("generate_social_drafts", True)
+
 USED_TOPICS_FILE = os.path.join(BASE_DIR, "used_topics.txt")
 DATE_LOG_FILE = os.path.join(BASE_DIR, "last_post_date.txt")
 TOKEN_FILE = os.path.join(BASE_DIR, "token.pickle")
 CLIENT_SECRET_FILE = os.path.join(BASE_DIR, "client_secret.json")
+SOCIAL_DRAFTS_FILE = os.path.join(BASE_DIR, "social_drafts.txt")
 
 
 def get_blogger_service():
@@ -237,6 +241,30 @@ def save_used_topic(topic_title):
         logging.error(f"Failed to save used topic: {e}")
 
 
+def save_social_drafts(post_title, post_url, ig_caption, ig_hashtags, fb_post):
+    """Appends a timestamped block of ready-to-copy social drafts.
+    These are NOT auto-posted — Instagram/Facebook API access requires
+    app review, so v1 gives you copy-paste-ready drafts instead. Safer
+    to ship, zero API approval wait for the buyer."""
+    try:
+        with open(SOCIAL_DRAFTS_FILE, "a", encoding="utf-8") as f:
+            f.write("=" * 60 + "\n")
+            f.write(f"Blog Post: {post_title}\n")
+            f.write(f"URL: {post_url}\n")
+            f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}\n")
+            f.write("-" * 60 + "\n")
+            f.write("INSTAGRAM CAPTION:\n")
+            f.write(ig_caption.strip() + "\n\n")
+            f.write("HASHTAGS:\n")
+            f.write(" ".join(f"#{h.strip().lstrip('#')}" for h in ig_hashtags) + "\n\n")
+            f.write("FACEBOOK POST:\n")
+            f.write(fb_post.strip() + "\n")
+            f.write("=" * 60 + "\n\n")
+        logging.info("Social drafts saved to social_drafts.txt")
+    except IOError as e:
+        logging.error(f"Failed to save social drafts: {e}")
+
+
 def generate_post(topic_title, image_keyword, labels_str, avoid_titles=None, model="llama-3.3-70b-versatile"):
     today = datetime.now().strftime("%B %d, %Y")
 
@@ -248,6 +276,20 @@ CRITICAL — TITLE UNIQUENESS: The titles below are ALREADY PUBLISHED or already
 ALREADY USED — DO NOT REPEAT THESE OR ANYTHING STRUCTURALLY CLOSE TO THEM:
 {avoid_list}
 """
+
+    social_fields_instructions = ""
+    social_json_fields = ""
+    if GENERATE_SOCIAL_DRAFTS:
+        social_fields_instructions = """
+10. SOCIAL REPURPOSING: After writing the blog post, also generate:
+    - An Instagram caption (120-200 words) that hooks in the first line, summarizes the single most useful insight from the post in a conversational tone, and ends with a soft CTA ("Full breakdown on the blog — link in bio").
+    - 12-15 relevant Instagram hashtags (no # symbol needed, just the words, mix of broad and niche-specific tags).
+    - A Facebook post (60-100 words) — slightly more direct/informational tone than Instagram, written for a feed that rewards clear value statements over aesthetic hooks.
+"""
+        social_json_fields = """
+- "ig_caption": string, Instagram caption as described above
+- "ig_hashtags": array of 12-15 strings (no # symbol)
+- "fb_post": string, Facebook post as described above"""
 
     prompt = f"""You are {NICHE_PERSONA}. Write a highly engaging, uniquely humanized blog post.
 
@@ -267,7 +309,7 @@ MANDATORY WRITING RULES FOR 100% HUMANIZED & AI-DETECTION-FREE CONTENT:
 7. FORMATTING FOR READABILITY: Use <h2> and <h3> tags, <b>bold text</b> for emphasis, short <ul>/<ol> lists, and blockquotes for rules/guidelines to make the post visually rich.
 8. WORD COUNT: MINIMUM 2000 words. Go extremely deep into the nuances. Do not pad. Add value through detailed edge cases, alternative solutions, and FAQs.
 9. THE CTA (Call to Action): End with a compelling CTA. Ask readers to comment on their experiences or apply a specific technique.
-
+{social_fields_instructions}
 STRUCTURE TO FOLLOW (expand heavily to hit word count):
 - High-Stakes Hook (Drop the reader into a real scenario with numbers/metrics)
 - The Hidden Problem (Why standard approaches fail)
@@ -283,7 +325,7 @@ JSON fields:
 - "title": string (use the topic but rephrase into engaging title — use formats like 'How I...', 'Why Most...', 'The Hidden Problem in...', 'X Steps to...')
 - "content": string with HTML using only <p>, <h2>, <h3>, <b>, <blockquote>, <pre>, <code>, <ul>, <ol>, <li> tags. No raw newlines inside string values.
 - "labels": array of exactly 3 strings from: {labels_str}
-- "image_keyword": single word for image search"""
+- "image_keyword": single word for image search{social_json_fields}"""
 
     try:
         response = groq_client.chat.completions.create(
@@ -447,6 +489,15 @@ def main():
     except Exception:
         logging.error("Exiting due to publish failure.")
         return
+
+    if GENERATE_SOCIAL_DRAFTS:
+        ig_caption = post_data.get('ig_caption', '')
+        ig_hashtags = post_data.get('ig_hashtags', [])
+        fb_post = post_data.get('fb_post', '')
+        if ig_caption or fb_post:
+            save_social_drafts(post_data['title'], url, ig_caption, ig_hashtags, fb_post)
+        else:
+            logging.warning("Social draft fields missing from Groq response — skipping social_drafts.txt for this run.")
 
     try:
         with open(DATE_LOG_FILE, "w") as f:

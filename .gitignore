@@ -7,5 +7,6 @@ used_topics.txt
 generated_titles.txt
 last_post_date.txt
 debug_groq.txt
+social_drafts.txt
 __pycache__/
 *.pyc
