@@ -1,5 +1,9 @@
-groq
 requests
 google-auth-oauthlib
 google-auth-httplib2
 google-api-python-client
+
+# AI provider — only install the one you set as AI_PROVIDER in config.py
+groq                      # if AI_PROVIDER = "groq"
+# openai                  # if AI_PROVIDER = "openai" — uncomment and pip install
+# google-generativeai     # if AI_PROVIDER = "gemini" — uncomment and pip install

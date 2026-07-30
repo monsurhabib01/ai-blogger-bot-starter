@@ -1,55 +1,53 @@
-from groq import Groq
+# =============================================================================
+# AI BLOGGER BOT — Multi-Provider Blog + Social Media Automation
+# =============================================================================
+
 import json
 import re
 import os
+import sys
+import time
 import pickle
 import random
 import requests
 import logging
+from logging.handlers import RotatingFileHandler
 from datetime import datetime
 from difflib import SequenceMatcher
 from google_auth_oauthlib.flow import InstalledAppFlow
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
-from config import GROQ_API_KEY, BLOG_ID, UNSPLASH_ACCESS_KEY
 
-# Dynamic base directory — works regardless of drive/folder location
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
-# Logging setup
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler(os.path.join(BASE_DIR, "bot_execution.log")),
-        logging.StreamHandler()
-    ]
+from config import (
+    AI_PROVIDER,
+    GROQ_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY,
+    BLOG_ID, UNSPLASH_ACCESS_KEY
 )
 
-# Groq setup
-groq_client = Groq(api_key=GROQ_API_KEY)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+SCHEDULED_MODE = "--scheduled" in sys.argv
 
-FALLBACK_MODEL = "llama-3.1-8b-instant"  # separate TPD pool from the 70b model
+# ── Logging setup ─────────────────────────────────────────────────────────────
+# RotatingFileHandler caps the log at 5MB x 3 backups so it never grows
+# unbounded on a bot that runs daily for months/years.
+# force=True ensures our config wins even if Google's libraries already
+# touched logging.getLogger() before we get here.
+_file_handler = RotatingFileHandler(
+    os.path.join(BASE_DIR, "bot_execution.log"),
+    maxBytes=5 * 1024 * 1024,
+    backupCount=3,
+    encoding="utf-8"
+)
+_console_handler = logging.StreamHandler()
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    handlers=[_file_handler, _console_handler],
+    force=True
+)
 
-MODEL_MAX_TOKENS = {
-    "llama-3.3-70b-versatile": 6000,
-    "llama-3.1-8b-instant": 4000,  # TPM limit is 6000; leave headroom for prompt tokens
-}
-
-
-class RateLimitHit(Exception):
-    """Raised when Groq returns 429/413 rate or size limit — signals 'stop
-    retrying this config' rather than 'transient error, try again'.
-    is_tpm=True means it's a per-minute/request-size limit (fixable by
-    shrinking the request or waiting seconds); False means a daily (TPD)
-    cap that won't clear until tomorrow."""
-    def __init__(self, message, is_tpm=False):
-        super().__init__(message)
-        self.is_tpm = is_tpm
-
-
-SCOPES = ['https://www.googleapis.com/auth/blogger']
+SCOPES = ["https://www.googleapis.com/auth/blogger"]
 
 # --- Load your niche, persona, and topic list from topics_config.json ---
 # Copy topics_config.example.json to topics_config.json and edit it for your blog.
@@ -60,9 +58,9 @@ with open(TOPICS_CONFIG_FILE, "r", encoding="utf-8") as f:
 
 NICHE_PERSONA = _cfg["niche_persona"]
 TARGET_READERS = _cfg["target_readers"]
-TOPICS = [tuple(t) for t in _cfg["topics"]]
+TOPICS_RAW = _cfg["topics"]
 
-# Social repurposing toggle — set to False in topics_config.json if you only want blog posts
+# Social repurposing toggle — set to false in topics_config.json if you only want blog posts
 GENERATE_SOCIAL_DRAFTS = _cfg.get("generate_social_drafts", True)
 
 USED_TOPICS_FILE = os.path.join(BASE_DIR, "used_topics.txt")
@@ -71,115 +69,87 @@ TOKEN_FILE = os.path.join(BASE_DIR, "token.pickle")
 CLIENT_SECRET_FILE = os.path.join(BASE_DIR, "client_secret.json")
 SOCIAL_DRAFTS_FILE = os.path.join(BASE_DIR, "social_drafts.txt")
 
+PROVIDER = AI_PROVIDER.lower().strip()
 
-def get_blogger_service():
-    creds = None
+# Groq-only: separate free-tier daily-cap pool to fall back to when the
+# primary model is rate-limited. OpenAI/Gemini don't need this — their
+# rate limits are billed/generous enough that a same-run fallback isn't
+# the relevant lever.
+GROQ_PRIMARY_MODEL = "llama-3.3-70b-versatile"
+GROQ_FALLBACK_MODEL = "llama-3.1-8b-instant"
+GROQ_MODEL_MAX_TOKENS = {
+    GROQ_PRIMARY_MODEL: 6000,
+    GROQ_FALLBACK_MODEL: 4000,  # TPM limit is 6000; leave headroom for prompt tokens
+}
 
-    if os.path.exists(TOKEN_FILE):
+
+class RateLimitHit(Exception):
+    """Raised only for Groq 429/413 responses — signals 'this model's quota
+    is done for now', distinct from a generic API/network error that's
+    worth a plain retry.
+    is_tpm=True means it's a per-minute/request-size limit (fixable by
+    shrinking the request or waiting seconds); False means a daily (TPD)
+    cap that won't clear until tomorrow."""
+    def __init__(self, message, is_tpm=False):
+        super().__init__(message)
+        self.is_tpm = is_tpm
+
+
+# ─────────────────────────────────────────────
+# TOPIC LOADER
+# ─────────────────────────────────────────────
+
+def load_topics():
+    if not TOPICS_RAW:
+        raise ValueError("topics_config.json has an empty 'topics' list. Add at least one topic.")
+    topics = []
+    for i, t in enumerate(TOPICS_RAW):
+        if not isinstance(t, list) or len(t) != 3:
+            raise ValueError(
+                f"topics_config.json entry #{i + 1} must be a [title, keyword, labels] list."
+            )
+        topics.append(tuple(t))
+    logging.info(f"Loaded {len(topics)} topics.")
+    return topics
+
+
+TOPICS = load_topics()
+
+
+def pick_topic():
+    used = set()
+    if os.path.exists(USED_TOPICS_FILE):
         try:
-            with open(TOKEN_FILE, 'rb') as token:
-                creds = pickle.load(token)
-        except (pickle.UnpicklingError, EOFError, IOError) as e:
-            logging.warning(f"Corrupted or inaccessible token file. Forcing re-auth. Error: {e}")
-            try:
-                os.remove(TOKEN_FILE)
-            except OSError:
-                pass
-            creds = None
+            with open(USED_TOPICS_FILE, "r", encoding="utf-8") as f:
+                used = {line.strip() for line in f if line.strip()}
+        except IOError as e:
+            logging.warning(f"Could not read used_topics.txt: {e}")
 
-    if not creds or not creds.valid:
+    available = [t for t in TOPICS if t[0] not in used]
+
+    if not available:
+        logging.info("All topics used — resetting topic history.")
         try:
-            if creds and creds.expired and creds.refresh_token:
-                try:
-                    logging.info("Token expired. Attempting to refresh...")
-                    creds.refresh(Request())
-                except Exception as refresh_err:
-                    logging.warning(f"Failed to refresh token: {refresh_err}. Attempting full re-auth.")
-                    flow = InstalledAppFlow.from_client_secrets_file(
-                        CLIENT_SECRET_FILE, SCOPES)
-                    creds = flow.run_local_server(port=0)
-            else:
-                logging.info("No valid token found. Starting full authentication...")
-                flow = InstalledAppFlow.from_client_secrets_file(
-                    CLIENT_SECRET_FILE, SCOPES)
-                creds = flow.run_local_server(port=0)
+            open(USED_TOPICS_FILE, "w").close()
+        except IOError as e:
+            logging.error(f"Failed to reset used_topics.txt: {e}")
+        available = TOPICS
 
-            with open(TOKEN_FILE, 'wb') as token:
-                pickle.dump(creds, token)
-            logging.info("Authentication successful and token saved.")
-        except Exception as e:
-            logging.error(f"Failed to authenticate with Google: {e}")
-            if os.path.exists(TOKEN_FILE):
-                logging.info(f"Removing invalid token file: {TOKEN_FILE}")
-                os.remove(TOKEN_FILE)
-            raise
+    return random.choice(available)
 
+
+def save_used_topic(title):
     try:
-        service = build('blogger', 'v3', credentials=creds)
-        return service
-    except Exception as e:
-        logging.error(f"Failed to build Blogger service: {e}")
-        raise
-
-
-def get_unsplash_image(keyword):
-    try:
-        url = "https://api.unsplash.com/photos/random"
-        params = {
-            "query": keyword,
-            "orientation": "landscape",
-            "client_id": UNSPLASH_ACCESS_KEY
-        }
-        response = requests.get(url, params=params, timeout=20)
-        response.raise_for_status()
-        data = response.json()
-        img_url = data['urls']['regular']
-        photographer = data['user']['name']
-        unsplash_link = data['links']['html']
-        img_html = (
-            f'<div style="text-align:center;margin-bottom:20px;">'
-            f'<img src="{img_url}" alt="{keyword}" style="max-width:100%;height:auto;border-radius:8px;"/>'
-            f'<p style="font-size:12px;color:#888;">Photo by '
-            f'<a href="{unsplash_link}?utm_source=blogger_bot&utm_medium=referral" target="_blank">{photographer}</a>'
-            f' on <a href="https://unsplash.com/?utm_source=blogger_bot&utm_medium=referral" target="_blank">Unsplash</a>'
-            f'</p></div>'
-        )
-        return img_html
-    except requests.exceptions.RequestException as e:
-        logging.error(f"Network error fetching Unsplash image: {e}")
-        return ""
-    except (KeyError, ValueError) as e:
-        logging.error(f"Invalid response from Unsplash: {e}")
-        return ""
-    except Exception as e:
-        logging.error(f"Unexpected error fetching image: {e}")
-        return ""
-
-
-def get_existing_titles(service, max_pages=5):
-    """Paginates so dedup isn't blind past the first 50 posts."""
-    titles = []
-    try:
-        request = service.posts().list(blogId=BLOG_ID, maxResults=50)
-        pages = 0
-        while request is not None and pages < max_pages:
-            posts = request.execute()
-            for post in posts.get('items', []):
-                titles.append(post['title'].lower().strip())
-            request = service.posts().list_next(request, posts)
-            pages += 1
-    except HttpError as e:
-        logging.error(f"Google API Error fetching existing titles: {e}")
-        return None
-    except Exception as e:
-        logging.error(f"Could not fetch existing titles: {e}")
-        return None
-    return titles
+        with open(USED_TOPICS_FILE, "a", encoding="utf-8") as f:
+            f.write(title + "\n")
+    except IOError as e:
+        logging.error(f"Failed to save used topic: {e}")
 
 
 def get_local_title_history():
-    """Permanent local record of every title ever generated — survives
-    beyond whatever window get_existing_titles() can see on Blogger."""
+    """Extra local record of every title ever generated — a cheap second
+    line of defense alongside get_existing_titles(), in case the Blogger
+    fetch ever fails partway or the blog has posts from before this bot."""
     path = os.path.join(BASE_DIR, "generated_titles.txt")
     if not os.path.exists(path):
         return []
@@ -201,71 +171,126 @@ def save_local_title(title):
 
 
 def is_similar_title(new_title, existing_titles, threshold=0.65):
-    new_title_lower = new_title.lower().strip()
+    new_lower = new_title.lower().strip()
     for existing in existing_titles:
-        ratio = SequenceMatcher(None, new_title_lower, existing).ratio()
+        ratio = SequenceMatcher(None, new_lower, existing).ratio()
         if ratio >= threshold:
             logging.info(f"Similar title found ({ratio:.0%} match): '{existing}'")
             return True
     return False
 
 
-def pick_topic():
-    used = set()
-    if os.path.exists(USED_TOPICS_FILE):
+# ─────────────────────────────────────────────
+# AI PROVIDER
+# ─────────────────────────────────────────────
+
+def get_ai_response(prompt_text, model=None):
+    """Dispatches to whichever provider is configured. `model` is only
+    meaningful for Groq (used by the rate-limit fallback logic in main())."""
+    if PROVIDER == "groq":
         try:
-            with open(USED_TOPICS_FILE, "r") as f:
-                used = set(f.read().splitlines())
-        except IOError as e:
-            logging.error(f"Failed to read used topics file: {e}")
-
-    available = [t for t in TOPICS if t[0] not in used]
-
-    if not available:
-        logging.info("All topics used. Resetting topic history.")
+            from groq import Groq
+        except ImportError:
+            raise RuntimeError("Groq package not installed. Run: pip install groq")
+        chosen_model = model or GROQ_PRIMARY_MODEL
+        client = Groq(api_key=GROQ_API_KEY)
         try:
-            open(USED_TOPICS_FILE, "w").close()
-        except IOError as e:
-            logging.error(f"Failed to reset used topics file: {e}")
-        available = TOPICS
+            resp = client.chat.completions.create(
+                model=chosen_model,
+                messages=[{"role": "user", "content": prompt_text}],
+                temperature=0.85,
+                max_tokens=GROQ_MODEL_MAX_TOKENS.get(chosen_model, 4000)
+            )
+        except Exception as e:
+            err_str = str(e)
+            if "rate_limit_exceeded" in err_str or "429" in err_str or "413" in err_str:
+                is_tpm = "tokens per minute" in err_str.lower() or "tpm" in err_str.lower()
+                raise RateLimitHit(err_str, is_tpm=is_tpm) from e
+            raise
+        return resp.choices[0].message.content.strip()
 
-    chosen = random.choice(available)
-    return chosen
+    elif PROVIDER == "openai":
+        try:
+            from openai import OpenAI
+        except ImportError:
+            raise RuntimeError("OpenAI package not installed. Run: pip install openai")
+        client = OpenAI(api_key=OPENAI_API_KEY)
+        resp = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": prompt_text}],
+            temperature=0.85,
+            max_tokens=6000
+        )
+        return resp.choices[0].message.content.strip()
+
+    elif PROVIDER == "gemini":
+        try:
+            import google.generativeai as genai
+        except ImportError:
+            raise RuntimeError("Gemini package not installed. Run: pip install google-generativeai")
+        genai.configure(api_key=GEMINI_API_KEY)
+        model_obj = genai.GenerativeModel("gemini-1.5-flash")
+        resp = model_obj.generate_content(prompt_text)
+        try:
+            return resp.text.strip()
+        except ValueError as e:
+            raise RuntimeError(f"Gemini safety filter blocked content: {e}")
+
+    else:
+        raise ValueError(
+            f"Unknown AI_PROVIDER: '{AI_PROVIDER}'. Valid values: 'groq', 'openai', 'gemini'"
+        )
 
 
-def save_used_topic(topic_title):
-    try:
-        with open(USED_TOPICS_FILE, "a") as f:
-            f.write(topic_title + "\n")
-    except IOError as e:
-        logging.error(f"Failed to save used topic: {e}")
+# ─────────────────────────────────────────────
+# POST DATA VALIDATION
+# ─────────────────────────────────────────────
+
+def validate_post_data(data):
+    if not isinstance(data, dict):
+        raise ValueError(f"AI returned non-dict type: {type(data)}")
+
+    for key in ("title", "content", "labels"):
+        if key not in data:
+            raise ValueError(f"AI response missing required field: '{key}'")
+
+    if not isinstance(data["title"], str) or not data["title"].strip():
+        raise ValueError("AI returned empty or non-string title")
+
+    if not isinstance(data["content"], str) or not data["content"].strip():
+        raise ValueError("AI returned empty or non-string content")
+
+    # labels sometimes comes back as a comma-separated string — coerce to list
+    if isinstance(data["labels"], str):
+        data["labels"] = [l.strip() for l in data["labels"].split(",") if l.strip()]
+        logging.warning("AI returned labels as string — converted to list.")
+    if not isinstance(data["labels"], list) or not data["labels"]:
+        raise ValueError("AI returned invalid labels (must be a non-empty list)")
+
+    # ig_hashtags sometimes comes back as a single string too — coerce the same way
+    if "ig_hashtags" in data and isinstance(data["ig_hashtags"], str):
+        data["ig_hashtags"] = [h.strip() for h in data["ig_hashtags"].split(",") if h.strip()]
+
+    return data
 
 
-def save_social_drafts(post_title, post_url, ig_caption, ig_hashtags, fb_post):
-    """Appends a timestamped block of ready-to-copy social drafts.
-    These are NOT auto-posted — Instagram/Facebook API access requires
-    app review, so v1 gives you copy-paste-ready drafts instead. Safer
-    to ship, zero API approval wait for the buyer."""
-    try:
-        with open(SOCIAL_DRAFTS_FILE, "a", encoding="utf-8") as f:
-            f.write("=" * 60 + "\n")
-            f.write(f"Blog Post: {post_title}\n")
-            f.write(f"URL: {post_url}\n")
-            f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}\n")
-            f.write("-" * 60 + "\n")
-            f.write("INSTAGRAM CAPTION:\n")
-            f.write(ig_caption.strip() + "\n\n")
-            f.write("HASHTAGS:\n")
-            f.write(" ".join(f"#{h.strip().lstrip('#')}" for h in ig_hashtags) + "\n\n")
-            f.write("FACEBOOK POST:\n")
-            f.write(fb_post.strip() + "\n")
-            f.write("=" * 60 + "\n\n")
-        logging.info("Social drafts saved to social_drafts.txt")
-    except IOError as e:
-        logging.error(f"Failed to save social drafts: {e}")
+def _strip_fences(raw):
+    """Strip markdown code fences only if they wrap the ENTIRE response —
+    avoids corrupting <pre><code> blocks that legitimately live inside the
+    JSON content field."""
+    stripped = raw.strip()
+    if stripped.startswith("```json") and stripped.endswith("```"):
+        stripped = stripped[7:-3].strip()
+    elif stripped.startswith("```") and stripped.endswith("```") and len(stripped) > 6:
+        stripped = stripped[3:-3].strip()
+    return stripped
 
 
-def generate_post(topic_title, image_keyword, labels_str, avoid_titles=None, model="llama-3.3-70b-versatile"):
+# ─────────────────────────────────────────────
+# CONTENT GENERATION
+# ─────────────────────────────────────────────
+
+def generate_post(topic_title, image_keyword, labels_str, avoid_titles=None, model=None):
     today = datetime.now().strftime("%B %d, %Y")
 
     avoid_block = ""
@@ -327,111 +352,264 @@ JSON fields:
 - "labels": array of exactly 3 strings from: {labels_str}
 - "image_keyword": single word for image search{social_json_fields}"""
 
-    try:
-        response = groq_client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.85,
-            max_tokens=MODEL_MAX_TOKENS.get(model, 4000)
-        )
-    except Exception as e:
-        err_str = str(e)
-        if "rate_limit_exceeded" in err_str or "429" in err_str or "413" in err_str:
-            logging.error(f"Groq rate/size limit hit on model {model}: {e}")
-            is_tpm = "tokens per minute" in err_str.lower() or "TPM" in err_str
-            raise RateLimitHit(err_str, is_tpm=is_tpm) from e
-        logging.error(f"Groq API Error: {e}")
-        raise
-
-    text = response.choices[0].message.content.strip()
-
-    if text.startswith('```json'):
-        text = text[7:]
-    elif text.startswith('```'):
-        text = text[3:]
-    if text.endswith('```'):
-        text = text[:-3]
-    text = text.strip()
-    text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', text)
+    raw = get_ai_response(prompt, model=model)
+    raw = _strip_fences(raw)
+    raw = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", raw)
 
     try:
-        return json.loads(text, strict=False)
+        data = json.loads(raw, strict=False)
     except json.JSONDecodeError as e:
-        logging.error(f"Failed to decode JSON from Groq. Raw output saved to debug_groq.txt")
+        logging.error(f"JSON decode failed at position {e.pos}: {e.msg}. Raw output saved to debug_ai.txt")
         try:
-            with open(os.path.join(BASE_DIR, "debug_groq.txt"), "w", encoding="utf-8") as f:
-                f.write(text)
+            with open(os.path.join(BASE_DIR, "debug_ai.txt"), "w", encoding="utf-8") as f:
+                f.write(raw)
         except IOError:
             pass
         raise
 
+    return validate_post_data(data)
+
+
+# ─────────────────────────────────────────────
+# UNSPLASH IMAGE
+# ─────────────────────────────────────────────
+
+def get_unsplash_image(keyword):
+    if not UNSPLASH_ACCESS_KEY or UNSPLASH_ACCESS_KEY == "your_unsplash_access_key_here":
+        logging.warning("Unsplash key not configured. Skipping cover image.")
+        return ""
+    try:
+        resp = requests.get(
+            "https://api.unsplash.com/photos/random",
+            params={"query": keyword, "orientation": "landscape", "client_id": UNSPLASH_ACCESS_KEY},
+            timeout=20
+        )
+        if resp.status_code == 403:
+            logging.warning("Unsplash: rate limit or invalid key (HTTP 403). Skipping image.")
+            return ""
+        if resp.status_code == 404:
+            logging.warning(f"Unsplash: no image for '{keyword}' (HTTP 404). Skipping image.")
+            return ""
+        resp.raise_for_status()
+        data = resp.json()
+        img_url = data["urls"]["regular"]
+        photographer = data["user"]["name"]
+        unsplash_link = data["links"]["html"]
+        return (
+            f'<div style="text-align:center;margin-bottom:20px;">'
+            f'<img src="{img_url}" alt="{keyword}" style="max-width:100%;height:auto;border-radius:8px;"/>'
+            f'<p style="font-size:12px;color:#888;">Photo by '
+            f'<a href="{unsplash_link}?utm_source=blogger_bot&utm_medium=referral" target="_blank">{photographer}</a>'
+            f' on <a href="https://unsplash.com/?utm_source=blogger_bot&utm_medium=referral" target="_blank">Unsplash</a>'
+            f'</p></div>'
+        )
+    except requests.exceptions.Timeout:
+        logging.error("Unsplash: request timed out. Skipping image.")
+        return ""
+    except KeyError as e:
+        logging.error(f"Unsplash: unexpected response structure — missing key {e}. Skipping image.")
+        return ""
+    except Exception as e:
+        logging.error(f"Unsplash: unexpected error: {e}. Skipping image.")
+        return ""
+
+
+# ─────────────────────────────────────────────
+# GOOGLE BLOGGER AUTH
+# ─────────────────────────────────────────────
+
+def get_blogger_service():
+    """Returns an authenticated Blogger API service object.
+
+    Scheduled/headless mode: if the token is missing or can't be silently
+    refreshed, raises RuntimeError with clear instructions instead of hanging
+    on a browser popup that Task Scheduler can never show.
+    Interactive mode: opens a browser for the full OAuth flow as normal."""
+    creds = None
+
+    if os.path.exists(TOKEN_FILE):
+        try:
+            with open(TOKEN_FILE, "rb") as f:
+                creds = pickle.load(f)
+        except Exception as e:
+            logging.warning(f"Token file corrupt — will re-authenticate: {e}")
+            try:
+                os.remove(TOKEN_FILE)
+            except OSError:
+                pass
+            creds = None
+
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            try:
+                creds.refresh(Request())
+                logging.info("OAuth token refreshed silently.")
+                with open(TOKEN_FILE, "wb") as f:
+                    pickle.dump(creds, f)
+                return build("blogger", "v3", credentials=creds)
+            except Exception as e:
+                logging.warning(f"Silent token refresh failed: {e}")
+                creds = None
+
+        if SCHEDULED_MODE:
+            raise RuntimeError(
+                "OAuth token missing or expired and cannot be refreshed silently.\n"
+                "Fix: run  python blogger_bot.py  manually once to re-authenticate,\n"
+                "then the scheduled task will work again."
+            )
+
+        logging.info("Starting interactive Google OAuth authentication...")
+        flow = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRET_FILE, SCOPES)
+        creds = flow.run_local_server(port=0)
+        with open(TOKEN_FILE, "wb") as f:
+            pickle.dump(creds, f)
+        logging.info("Authentication successful. Token saved.")
+
+    try:
+        return build("blogger", "v3", credentials=creds)
+    except Exception as e:
+        logging.error(f"Failed to build Blogger service: {e}")
+        raise
+
+
+def get_existing_titles(service):
+    """Fetches ALL post titles via pagination, requesting only the title
+    field (fields="items(title),nextPageToken") so a blog with hundreds of
+    long posts doesn't risk hitting the Blogger API's response size limit."""
+    titles = []
+    page_token = None
+    page = 1
+    try:
+        while True:
+            kwargs = {
+                "blogId": BLOG_ID,
+                "maxResults": 500,
+                "fields": "items(title),nextPageToken"
+            }
+            if page_token:
+                kwargs["pageToken"] = page_token
+
+            result = service.posts().list(**kwargs).execute()
+            for post in result.get("items", []):
+                titles.append(post["title"].lower().strip())
+
+            page_token = result.get("nextPageToken")
+            logging.info(f"Fetched titles page {page} — {len(titles)} total.")
+            page += 1
+            if not page_token:
+                break
+    except HttpError as e:
+        logging.error(f"Blogger API error fetching titles: {e}")
+        return None
+    except Exception as e:
+        logging.error(f"Unexpected error fetching titles: {e}")
+        return None
+
+    return titles
+
+
+def save_social_drafts(post_title, post_url, ig_caption, ig_hashtags, fb_post):
+    """Appends a timestamped block of ready-to-copy social drafts.
+    These are NOT auto-posted — Instagram/Facebook API access requires
+    app review, so this gives copy-paste-ready drafts instead. Safer to
+    ship, zero API approval wait for the buyer."""
+    try:
+        with open(SOCIAL_DRAFTS_FILE, "a", encoding="utf-8") as f:
+            f.write("=" * 60 + "\n")
+            f.write(f"Blog Post: {post_title}\n")
+            f.write(f"URL: {post_url}\n")
+            f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}\n")
+            f.write("-" * 60 + "\n")
+            f.write("INSTAGRAM CAPTION:\n")
+            f.write(ig_caption.strip() + "\n\n")
+            f.write("HASHTAGS:\n")
+            f.write(" ".join(f"#{h.strip().lstrip('#')}" for h in ig_hashtags) + "\n\n")
+            f.write("FACEBOOK POST:\n")
+            f.write(fb_post.strip() + "\n")
+            f.write("=" * 60 + "\n\n")
+        logging.info("Social drafts saved to social_drafts.txt")
+    except IOError as e:
+        logging.error(f"Failed to save social drafts: {e}")
+
 
 def publish_post(service, title, content, labels):
-    post_body = {
-        'title': title,
-        'content': content,
-        'labels': labels
-    }
     try:
         post = service.posts().insert(
             blogId=BLOG_ID,
-            body=post_body,
+            body={"title": title, "content": content, "labels": labels},
             isDraft=False
         ).execute()
-        return post.get('url', 'Published successfully')
+        return post.get("url", "Published successfully")
     except HttpError as e:
-        logging.error(f"Google API Error publishing post: {e}")
+        # e.resp.status is a STRING in googleapiclient — must cast to int
+        if int(e.resp.status) == 409:
+            raise RuntimeError(f"Blogger rejected post as duplicate: '{title}'")
+        logging.error(f"Blogger API error (HTTP {e.resp.status}): {e}")
         raise
     except Exception as e:
-        logging.error(f"Unexpected error publishing post: {e}")
+        logging.error(f"Unexpected publish error: {e}")
         raise
 
 
-def main():
-    logging.info(f"Starting blog bot - {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+# ─────────────────────────────────────────────
+# MAIN
+# ─────────────────────────────────────────────
 
+def main():
+    mode_label = "SCHEDULED" if SCHEDULED_MODE else "INTERACTIVE"
+    logging.info(f"=== AI Blogger Bot [{mode_label}] ({PROVIDER}) — {datetime.now().strftime('%Y-%m-%d %H:%M')} ===")
+
+    # ── One post per day guard ────────────────────────────────────────────────
     today_str = datetime.now().strftime("%Y-%m-%d")
     if os.path.exists(DATE_LOG_FILE):
         try:
             with open(DATE_LOG_FILE, "r") as f:
-                last_date = f.read().strip()
-            if last_date == today_str:
-                logging.info(f"Already posted today ({today_str}). Exiting.")
-                return
+                if f.read().strip() == today_str:
+                    logging.info(f"Already posted today ({today_str}). Exiting.")
+                    return
         except IOError as e:
-            logging.warning(f"Could not read date log file: {e}")
+            logging.warning(f"Date log unreadable: {e}")
 
-    logging.info("Connecting to Blogger...")
+    # ── Connect to Blogger ────────────────────────────────────────────────────
+    logging.info("Connecting to Google Blogger...")
     try:
         service = get_blogger_service()
-    except Exception:
-        logging.error("Exiting due to Blogger API connection failure.")
+    except RuntimeError as e:
+        logging.error(str(e))
+        return
+    except Exception as e:
+        logging.error(f"Could not connect to Blogger: {e}")
         return
 
-    logging.info("Fetching existing titles...")
+    # ── Fetch all post titles for duplicate detection ─────────────────────────
     existing_titles = get_existing_titles(service)
     if existing_titles is None:
-        logging.error("Exiting because we cannot verify existing posts (to prevent duplicates).")
+        logging.error("Cannot fetch existing titles — aborting to prevent duplicates.")
         return
-    logging.info(f"Found {len(existing_titles)} existing posts (paginated).")
+    logging.info(f"Fetched {len(existing_titles)} existing post titles.")
 
     local_history = get_local_title_history()
-    # Combine both dedup sources — Blogger's window can go blind past ~250 posts,
-    # local_history never does.
     all_known_titles = list(dict.fromkeys(existing_titles + local_history))
     logging.info(f"Local title history: {len(local_history)} entries.")
 
+    # ── Pick topic ────────────────────────────────────────────────────────────
     topic_title, image_keyword, labels_str = pick_topic()
     logging.info(f"Selected topic: {topic_title}")
 
+    # ── Generate content ──────────────────────────────────────────────────────
+    # Up to 5 attempts total. For Groq specifically: a RateLimitHit switches
+    # to the fallback model (daily cap) or just retries with a corrected
+    # token budget (per-minute cap) rather than burning an attempt on the
+    # same doomed request. For any provider: a title collision regenerates;
+    # any other error gets a short sleep-and-retry.
     max_attempts = 5
     post_data = None
-    rejected_titles = []  # titles Groq already tried and got flagged this run
-    current_model = "llama-3.3-70b-versatile"
+    rejected_titles = []
+    current_model = GROQ_PRIMARY_MODEL  # only used when PROVIDER == "groq"
     rate_limited_models = set()
 
     for attempt in range(1, max_attempts + 1):
-        logging.info(f"Generating content (attempt {attempt}, model={current_model})...")
+        logging.info(f"Generating content (attempt {attempt}/{max_attempts}, model={current_model if PROVIDER == 'groq' else PROVIDER})...")
 
         if attempt == 2 and rejected_titles:
             logging.warning(f"Topic '{topic_title}' exhausted after 1 attempt — switching topic.")
@@ -444,69 +622,77 @@ def main():
             post_data = generate_post(
                 topic_title, image_keyword, labels_str,
                 avoid_titles=rejected_titles + local_history[-20:],
-                model=current_model
+                model=current_model if PROVIDER == "groq" else None
             )
             logging.info(f"Generated title: {post_data['title']}")
-            if not is_similar_title(post_data['title'], all_known_titles):
+            if not is_similar_title(post_data["title"], all_known_titles):
                 break
             logging.warning("Title too similar — regenerating...")
-            rejected_titles.append(post_data['title'])
+            rejected_titles.append(post_data["title"])
+            post_data = None
         except RateLimitHit as e:
             rate_limited_models.add(current_model)
             if e.is_tpm:
-                # Per-minute/request-size limit — MODEL_MAX_TOKENS already fixes
-                # the request size for next attempt on this same model. Don't
-                # burn a model switch on this; just let the loop retry.
                 logging.warning(f"'{current_model}' hit a per-minute/size limit — retrying with corrected budget.")
                 rate_limited_models.discard(current_model)
                 continue
-            # True daily (TPD) cap — retrying this model today is pointless.
-            if current_model != FALLBACK_MODEL and FALLBACK_MODEL not in rate_limited_models:
-                logging.warning(f"'{current_model}' TPD exhausted. Switching to fallback model '{FALLBACK_MODEL}'.")
-                current_model = FALLBACK_MODEL
+            if current_model != GROQ_FALLBACK_MODEL and GROQ_FALLBACK_MODEL not in rate_limited_models:
+                logging.warning(f"'{current_model}' daily cap exhausted. Switching to fallback model '{GROQ_FALLBACK_MODEL}'.")
+                current_model = GROQ_FALLBACK_MODEL
             else:
-                logging.error("All available models are rate-limited today. Exiting cleanly (no point retrying).")
+                logging.error("All available Groq models are rate-limited today. Exiting cleanly.")
                 return
+        except (json.JSONDecodeError, ValueError, RuntimeError) as e:
+            logging.warning(f"Generation attempt {attempt} failed: {e}")
+            if attempt < max_attempts:
+                time.sleep(3)
         except Exception as e:
-            logging.error(f"Generation error on attempt {attempt}: {e}")
-    else:
-        logging.error("Could not generate unique content after 5 attempts. Exiting.")
-        return
+            logging.warning(f"Unexpected generation error on attempt {attempt}: {e}")
+            if attempt < max_attempts:
+                time.sleep(3)
 
     if not post_data:
-        logging.error("No post data generated. Exiting.")
+        logging.error("Could not generate unique content after all attempts. Exiting.")
         return
 
-    logging.info("Fetching image from Unsplash...")
-    img_html = get_unsplash_image(image_keyword)
+    logging.info(f"Final title: '{post_data['title']}'")
 
-    full_content = img_html + post_data['content']
+    # ── Fetch cover image ──────────────────────────────────────────────────────
+    keyword_for_image = post_data.get("image_keyword") or image_keyword
+    logging.info(f"Fetching Unsplash image for: '{keyword_for_image}'")
+    img_html = get_unsplash_image(keyword_for_image)
 
-    logging.info("Publishing post...")
+    # ── Publish ────────────────────────────────────────────────────────────────
+    full_content = img_html + post_data["content"]
+    logging.info("Publishing to Blogger...")
     try:
-        url = publish_post(service, post_data['title'], full_content, post_data['labels'])
+        url = publish_post(service, post_data["title"], full_content, post_data["labels"])
         logging.info(f"Published: {url}")
-    except Exception:
-        logging.error("Exiting due to publish failure.")
+    except Exception as e:
+        logging.error(f"Publish failed: {e}")
         return
 
+    # ── Social drafts ──────────────────────────────────────────────────────────
     if GENERATE_SOCIAL_DRAFTS:
-        ig_caption = post_data.get('ig_caption', '')
-        ig_hashtags = post_data.get('ig_hashtags', [])
-        fb_post = post_data.get('fb_post', '')
+        ig_caption = post_data.get("ig_caption", "")
+        ig_hashtags = post_data.get("ig_hashtags", [])
+        fb_post = post_data.get("fb_post", "")
         if ig_caption or fb_post:
-            save_social_drafts(post_data['title'], url, ig_caption, ig_hashtags, fb_post)
+            save_social_drafts(post_data["title"], url, ig_caption, ig_hashtags, fb_post)
         else:
-            logging.warning("Social draft fields missing from Groq response — skipping social_drafts.txt for this run.")
+            logging.warning("Social draft fields missing from AI response — skipping social_drafts.txt for this run.")
 
+    # ── Update state ───────────────────────────────────────────────────────────
     try:
         with open(DATE_LOG_FILE, "w") as f:
             f.write(today_str)
         save_used_topic(topic_title)
-        save_local_title(post_data['title'])
-        logging.info("Date log and topic log updated.")
+        save_local_title(post_data["title"])
+        logging.info("State logs updated.")
     except IOError as e:
-        logging.error(f"Post was published, but failed to update local logs: {e}")
+        logging.warning(f"Post published but state log update failed: {e}")
+
+    logging.info("=== Run complete ===")
 
 
 if __name__ == "__main__":

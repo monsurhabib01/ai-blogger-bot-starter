@@ -1,6 +1,13 @@
 # Rename this file to config.py and fill in your own values.
 # Never commit config.py with real keys to a public repo.
 
-GROQ_API_KEY = "your-groq-api-key-here"       # Free tier: https://console.groq.com
-BLOG_ID = "your-blogger-blog-id-here"          # Found in Blogger dashboard URL
-UNSPLASH_ACCESS_KEY = "your-unsplash-key-here" # Free tier: https://unsplash.com/developers
+# Choose ONE: "groq" (free) | "openai" (paid, best quality) | "gemini" (free tier)
+AI_PROVIDER = "groq"
+
+# Only fill the key for the provider you chose above — the others can stay as placeholders.
+GROQ_API_KEY = "your-groq-api-key-here"          # Free: https://console.groq.com
+OPENAI_API_KEY = "your-openai-api-key-here"      # Paid: https://platform.openai.com/api-keys
+GEMINI_API_KEY = "your-gemini-api-key-here"      # Free tier: https://aistudio.google.com/apikey
+
+BLOG_ID = "your-blogger-blog-id-here"            # Found in Blogger dashboard URL
+UNSPLASH_ACCESS_KEY = "your-unsplash-key-here"   # Free: https://unsplash.com/developers (leave "" to skip images)
